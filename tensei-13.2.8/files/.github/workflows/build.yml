@@ -1,0 +1,93 @@
+name: Build TenSeiGram APK
+
+# Builds the arm64-v8a release APK on a GitHub-hosted runner and uploads it as a
+# workflow artifact (no GitHub Release is created). Use the "Run workflow" button
+# (workflow_dispatch) or push to main/master.
+#
+# Signing: nothing to configure here. The project's own signing config
+# (TMessagesProj_App/build.gradle -> signingConfigs.release) signs with
+# TMessagesProj/config/tenseigram.jks, whose passwords are read from
+# gradle.properties (RELEASE_STORE_PASSWORD / RELEASE_KEY_ALIAS /
+# RELEASE_KEY_PASSWORD) - exactly how the project's release CI signs. That
+# keystore's certificate matches the published v13.2.1 APK, so APKs built by
+# this workflow install as updates over it. Keep this repo private: the
+# keystore and its passwords are committed in the tree.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+    paths-ignore:
+      - 'README.md'
+      - 'images/**'
+      - 'docs/**'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Arm64 Release APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Checkout Submodules Required for Build
+        run: |
+          git submodule update --init --depth 1 TMessagesProj_Modules/media TMessagesProj/lib/jlatexmath
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'gradle'
+
+      # Environment matched to the project's own release pipeline
+      # (.github/workflows/build-and-release.yml + Dockerfile): genuine Google
+      # SDK components at exactly the versions the Gradle build pins
+      # (platform 36, build-tools 36.0.0, NDK 27.0.12077973, cmake 3.22.1).
+      # The genuine android-36 android.jar is required: the app sources import
+      # android.hardware.fingerprint, which stripped/custom android.jar
+      # variants lack (that is what broke the local sandbox build).
+      - name: Set up Android SDK (platform 36, build-tools 36, NDK 27, cmake)
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0" "ndk;27.0.12077973" "cmake;3.22.1"
+
+      - name: Grant Execute Permission to Gradle Wrapper
+        run: chmod +x gradlew
+
+      - name: Build ARM64 Release APK
+        run: |
+          ./gradlew :TMessagesProj_App:assembleArm64Release \
+            -Dorg.gradle.jvmargs="-Xmx5g -XX:MaxMetaspaceSize=1g" \
+            --no-daemon -x test
+
+      - name: Prepare APK Artifact
+        run: |
+          VERSION=$(grep '^APP_VERSION_NAME=' gradle.properties | cut -d= -f2)
+          echo "APP_VERSION=$VERSION" >> $GITHUB_ENV
+          mkdir -p build_apks
+          ARM64_SRC=$(find TMessagesProj_App/build/outputs/apk/arm64/release -name "*.apk" | head -n 1)
+          if [ ! -f "$ARM64_SRC" ]; then
+            echo "ERROR: arm64 release APK not found"
+            exit 1
+          fi
+          cp "$ARM64_SRC" "build_apks/TenSeiGram-v${VERSION}-arm64-v8a.apk"
+          ls -lh build_apks/
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TenSeiGram-v${{ env.APP_VERSION }}-arm64-v8a
+          path: build_apks/*
+          if-no-files-found: error
